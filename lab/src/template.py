@@ -176,9 +176,26 @@ def consume_batch_with_sink(
            for every touched partition.
         6. Return number of processed messages.
     """
-    # TODO 4: Replace placeholder with at-least-once consumer loop.
-    _ = (broker, topic, group_id, sink, crash_after_n)
-    return 0
+    processed = 0
+    next_offsets: Dict[int, int] = {}
+    for msg in broker.poll_ordered_by_lsn(topic, group_id):
+        evt = msg.value
+        if evt is not None:  # tombstone: nothing to write, but its offset still gets committed
+            op, row, lsn = evt["op"], evt["after"], evt["lsn"]
+            if op in ("c", "u", "r"):
+                write = sink.upsert_shipment if sink.mode == "merge" else sink.append_shipment
+                write(row["shipment_id"], row["depot_id"], row["cod_amount_vnd"], row["status"], lsn)
+            elif op == "d" and sink.mode == "merge":
+                sink.delete_shipment(msg.key, lsn)
+        processed += 1
+        next_offsets[msg.partition] = max(next_offsets.get(msg.partition, 0), msg.offset + 1)
+        if crash_after_n is not None and processed == crash_after_n:
+            # Sink already written, offsets not committed -> these messages will be replayed.
+            raise SimulatedCrashError(f"Consumer crashed after {processed} messages, before offset commit")
+
+    for partition, next_offset in next_offsets.items():
+        broker.commit_offset(topic, group_id, partition, next_offset)
+    return processed
 
 
 def run_crash_and_replay_proof(
@@ -209,24 +226,55 @@ def run_crash_and_replay_proof(
         - append_baseline_sha256: str
         - replay_extra_rows: int (append_count - append_baseline_count)
     """
-    # TODO 5: Implement Golden Run vs. Merge Crash-Replay vs. Append Crash-Replay.
-    _ = (events_path, crash_after_n)
+    events_path = events_path or RAW_DATA_DIR / "logix_cod_events.jsonl"
+    events = [
+        json.loads(line)
+        for line in Path(events_path).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    topic, group_id = "logix.public.cod_shipments", "cod-settlement-sink"
+
+    def run(mode: str, crash: Optional[int]) -> CodSinkTable:
+        # Fresh broker + sink per run so the four runs cannot leak state into each other.
+        broker = LocalKafkaBroker()
+        broker.create_topic(topic)
+        for e in events:
+            broker.produce(topic, key=e["key"], value=e["value"])
+        sink = CodSinkTable(mode=mode)
+        if crash is not None:
+            try:
+                consume_batch_with_sink(broker, topic, group_id, sink, crash_after_n=crash)
+            except SimulatedCrashError:
+                pass  # restart: offsets were never committed, so the batch replays from the start
+        consume_batch_with_sink(broker, topic, group_id, sink)
+        return sink
+
+    golden = run("merge", None)
+    merge = run("merge", crash_after_n)
+    append_baseline = run("append", None)
+    append = run("append", crash_after_n)
+
+    g = (golden.row_count(), golden.total_cod_vnd(), golden.sha256_checksum())
+    m = (merge.row_count(), merge.total_cod_vnd(), merge.sha256_checksum())
+    a = (append.row_count(), append.total_cod_vnd(), append.sha256_checksum())
+    b = (append_baseline.row_count(), append_baseline.total_cod_vnd(), append_baseline.sha256_checksum())
+
     return {
-        "golden_count": 0,
-        "golden_total_cod_vnd": 0,
-        "golden_sha256": "",
-        "merge_count": 0,
-        "merge_total_cod_vnd": 0,
-        "merge_sha256": "",
-        "merge_matches_golden": False,
-        "append_count": 0,
-        "append_total_cod_vnd": 0,
-        "append_sha256": "",
-        "append_corrupted": False,
-        "append_baseline_count": 0,
-        "append_baseline_total_cod_vnd": 0,
-        "append_baseline_sha256": "",
-        "replay_extra_rows": 0,
+        "golden_count": g[0],
+        "golden_total_cod_vnd": g[1],
+        "golden_sha256": g[2],
+        "merge_count": m[0],
+        "merge_total_cod_vnd": m[1],
+        "merge_sha256": m[2],
+        "merge_matches_golden": m == g,
+        "append_count": a[0],
+        "append_total_cod_vnd": a[1],
+        "append_sha256": a[2],
+        "append_corrupted": a != g,
+        "append_baseline_count": b[0],
+        "append_baseline_total_cod_vnd": b[1],
+        "append_baseline_sha256": b[2],
+        "replay_extra_rows": a[0] - b[0],
     }
 
 
