@@ -55,14 +55,41 @@ def run_delete_visibility_drill(
     # 4. Update hop_shipment_id: IN_TRANSIT -> DELIVERY_FAILED -> COD_COLLECTED
     # 5. Hard-delete delete_shipment_id
     # 6. Compare extract_nightly_batch() vs. read_cdc_events("logix_m1_slot", include_tombstones=True)
-    _ = (seed_path, delete_shipment_id, hop_shipment_id)
+    seed_path = seed_path or RAW_DATA_DIR / "logix_shipments_seed.json"
+    seed = json.loads(Path(seed_path).read_text(encoding="utf-8"))
+
+    db = SourceDatabase()
+    slot = "logix_m1_slot"
+    db.create_replication_slot(slot, start_lsn=0)  # before writes, so CDC sees everything
+    for shipment in seed:
+        db.insert_shipment(shipment)
+
+    ts = max(int(s["updated_at_ms"]) for s in seed)
+    for status in ("IN_TRANSIT", "DELIVERY_FAILED", "COD_COLLECTED"):
+        ts += 60_000
+        db.update_shipment_status(hop_shipment_id, status, ts)
+    db.hard_delete_shipment(delete_shipment_id, ts + 60_000)
+
+    batch = db.extract_nightly_batch()
+    cdc = db.read_cdc_events(slot, include_tombstones=True)
+
+    # Tombstones have value=None: filter them out before touching the payload.
+    tombstones = [e for e in cdc if e["key"] == delete_shipment_id and e["value"] is None]
+    envelopes = [e for e in cdc if e["value"] is not None]
+    deletes = [e for e in envelopes if e["key"] == delete_shipment_id and e["value"]["op"] == "d"]
+    hop_statuses = [
+        e["value"]["after"]["status"]
+        for e in envelopes
+        if e["key"] == hop_shipment_id and e["value"]["after"] is not None
+    ]
+
     return {
-        "batch_shipment_ids": [],
-        "batch_saw_delete": True,
-        "batch_saw_intermediate_failed": True,
-        "cdc_delete_events": [],
-        "tombstone_events": [],
-        "cdc_hop_statuses": [],
+        "batch_shipment_ids": [r["shipment_id"] for r in batch],
+        "batch_saw_delete": any(r["shipment_id"] == delete_shipment_id for r in batch),
+        "batch_saw_intermediate_failed": any(r["status"] == "DELIVERY_FAILED" for r in batch),
+        "cdc_delete_events": deletes,
+        "tombstone_events": tombstones,
+        "cdc_hop_statuses": hop_statuses,
     }
 
 
